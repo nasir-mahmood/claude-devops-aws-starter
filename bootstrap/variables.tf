@@ -72,8 +72,8 @@ variable "agent_trusted_principal_arns" {
     the claude-readonly agent role. Empty = any principal in this account that has
     sts:AssumeRole permission for it.
   EOT
-  type    = list(string)
-  default = []
+  type        = list(string)
+  default     = []
 }
 
 variable "agent_dev_state_prefix" {
