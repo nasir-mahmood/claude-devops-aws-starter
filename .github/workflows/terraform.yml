@@ -16,6 +16,7 @@ name: terraform
 on:
   pull_request:
     paths:
+      - "bootstrap/**"
       - "envs/**"
       - "modules/**"
       - ".github/workflows/terraform.yml"
@@ -25,8 +26,10 @@ on:
   push:
     branches: [main]
     paths:
+      - "bootstrap/**"
       - "envs/**"
       - "modules/**"
+      - ".github/workflows/terraform.yml"
   workflow_dispatch:
 
 permissions: {}
