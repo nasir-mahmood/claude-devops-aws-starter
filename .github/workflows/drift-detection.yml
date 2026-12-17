@@ -1,0 +1,112 @@
+# Nightly drift detection: plan each env; on drift open/update an issue (deterministic),
+# then optionally let Claude triage it (vars.CLAUDE_ENABLED=true + CLAUDE_DRIFT_TRIAGE=true).
+# Skipped until AWS_PLAN_ROLE_ARN is set.
+name: drift-detection
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # 03:17 UTC daily
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  TF_VERSION: ${{ vars.TF_VERSION || '1.17.3' }}
+  SUMMARIZER: .claude/skills/terraform-plan-review/scripts/summarize_plan.py
+
+jobs:
+  drift:
+    name: drift (${{ matrix.env }})
+    if: vars.AWS_PLAN_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, prod]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: gha-drift-${{ matrix.env }}-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Plan
+        id: plan
+        working-directory: envs/${{ matrix.env }}
+        run: |
+          terraform init -no-color -lock-timeout=5m
+          set +e
+          terraform plan -no-color -lock=false -detailed-exitcode -out=tfplan > /dev/null 2> plan.err
+          code=$?
+          set -e
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then cat plan.err; exit 1; fi
+          if [ "$code" -eq 2 ]; then
+            terraform show -json tfplan > plan.json
+            python3 "$GITHUB_WORKSPACE/$SUMMARIZER" plan.json --label "${{ matrix.env }}" --output "$GITHUB_WORKSPACE/drift-${{ matrix.env }}.md"
+            rm -f plan.json
+          fi
+          rm -f tfplan plan.err
+
+      - name: Open or update drift issue
+        id: issue
+        if: steps.plan.outputs.exitcode == '2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENV_NAME: ${{ matrix.env }}
+        run: |
+          title="Drift detected: ${ENV_NAME}"
+          gh label create drift --color B60205 --description "Terraform drift" --force >/dev/null
+          num=$(gh issue list --label drift --state open --search "in:title \"$title\"" --json number -q '.[0].number')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body-file "drift-${ENV_NAME}.md"
+          else
+            num=$(gh issue create --title "$title" --label drift --body-file "drift-${ENV_NAME}.md" | grep -oE '[0-9]+$')
+          fi
+          echo "number=$num" >> "$GITHUB_OUTPUT"
+          cat "drift-${ENV_NAME}.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: AWS credentials for Bedrock
+        if: steps.plan.outputs.exitcode == '2' && vars.CLAUDE_ENABLED == 'true' && vars.CLAUDE_DRIFT_TRIAGE == 'true' && vars.CLAUDE_USE_BEDROCK == 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.CLAUDE_BEDROCK_ROLE_ARN }}
+          role-session-name: gha-claude-drift-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Claude triage
+        if: steps.plan.outputs.exitcode == '2' && vars.CLAUDE_ENABLED == 'true' && vars.CLAUDE_DRIFT_TRIAGE == 'true'
+        uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          use_bedrock: ${{ vars.CLAUDE_USE_BEDROCK == 'true' && 'true' || 'false' }}
+          claude_args: >-
+            --max-turns 15
+            --allowedTools "Read,Grep,Glob,Write,Bash(git log *),Bash(gh issue comment *),Bash(gh issue view *)"
+          prompt: |
+            Terraform drift was detected in env `${{ matrix.env }}`. The redacted summary is in
+            ./drift-${{ matrix.env }}.md (never request raw plan JSON or state).
+            Load the `terraform-plan-review` skill. For each drifted resource decide:
+            likely cause (console change, another pipeline, provider default change, expected
+            churn), risk, and recommendation: CODIFY (update Terraform to match reality) or
+            REVERT (re-apply code). Check `git log -n 20 -- envs/${{ matrix.env }} modules` for context.
+            Write triage.md (max 30 lines) and post it with
+            `gh issue comment ${{ steps.issue.outputs.number }} --body-file triage.md`.

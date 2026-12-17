@@ -1,0 +1,308 @@
+# Terraform delivery: validate -> plan (per env) -> Claude review on PRs; plan -> approve -> apply on main.
+#
+# Required configuration (values come from `terraform -chdir=bootstrap output github_variables`):
+#   Repo variables:        AWS_REGION, AWS_PLAN_ROLE_ARN
+#   Environment variables: AWS_APPLY_ROLE_ARN   (in environments "dev" and "prod")
+#   Environment "prod":    required reviewers, deployment branch = main
+#   Claude review (opt-in): vars CLAUDE_ENABLED=true, plus secret ANTHROPIC_API_KEY
+#                           OR vars CLAUDE_USE_BEDROCK=true + CLAUDE_BEDROCK_ROLE_ARN
+#   Optional:              vars TF_VERSION, CLAUDE_MODEL
+#
+# Until AWS_PLAN_ROLE_ARN is set, only `validate` runs (fresh forks/template copies stay green).
+#
+# Pin third-party actions to commit SHAs (Dependabot keeps them current). Tags are used here for readability.
+name: terraform
+
+on:
+  pull_request:
+    paths:
+      - "envs/**"
+      - "modules/**"
+      - ".github/workflows/terraform.yml"
+      - "scripts/validate.sh"
+      - ".tflint.hcl"
+      - ".checkov.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "envs/**"
+      - "modules/**"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  TF_VERSION: ${{ vars.TF_VERSION || '1.17.3' }}
+  SUMMARIZER: .claude/skills/terraform-plan-review/scripts/summarize_plan.py
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: latest
+
+      - name: Install checkov
+        run: pipx install "checkov>=3,<4"
+
+      - name: Cache plugins
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.terraform.d/plugin-cache
+            ~/.tflint.d/plugins
+          key: tf-${{ runner.os }}-${{ hashFiles('**/.terraform.lock.hcl', '.tflint.hcl') }}
+
+      - name: Setup status
+        if: vars.AWS_PLAN_ROLE_ARN == ''
+        run: echo "::notice title=AWS not configured::plan/apply are skipped until the repo variable AWS_PLAN_ROLE_ARN is set. See docs/setup.md"
+
+      - name: validate.sh
+        env:
+          STRICT: "1"
+          GITHUB_TOKEN: ${{ github.token }} # tflint --init rate limits
+        run: ./scripts/validate.sh bootstrap modules/* envs/*
+
+  plan:
+    name: plan (${{ matrix.env }})
+    needs: validate
+    # Skip until AWS is configured; fork PRs get no OIDC token or secrets.
+    if: >-
+      vars.AWS_PLAN_ROLE_ARN != '' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, prod]
+    concurrency:
+      group: tf-plan-${{ matrix.env }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        working-directory: envs/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: gha-plan-${{ matrix.env }}-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -lock-timeout=5m -no-color
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -lock-timeout=5m -no-color -detailed-exitcode -out=tfplan > plan.log 2>&1
+          code=$?
+          set -e
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          grep -E "^Plan:|^No changes" plan.log || true
+          if [ "$code" -eq 1 ]; then echo "::error::terraform plan failed"; cat plan.log; exit 1; fi
+
+      - name: Redacted summary
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/plan-summaries"
+          terraform show -json tfplan > plan.json
+          python3 "$GITHUB_WORKSPACE/$SUMMARIZER" plan.json --label "${{ matrix.env }}" \
+            --output "$GITHUB_WORKSPACE/plan-summaries/${{ matrix.env }}.md"
+          rm -f plan.json plan.log
+          cat "$GITHUB_WORKSPACE/plan-summaries/${{ matrix.env }}.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan-summary-${{ matrix.env }}
+          path: plan-summaries/${{ matrix.env }}.md
+          retention-days: 5
+
+      # The binary plan contains sensitive values: keep it only for the apply job, 1 day.
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request' && steps.plan.outputs.exitcode == '2'
+        with:
+          name: tfplan-${{ matrix.env }}
+          path: envs/${{ matrix.env }}/tfplan
+          retention-days: 1
+
+      - name: Sticky PR comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v8
+        env:
+          ENV_NAME: ${{ matrix.env }}
+        with:
+          script: |
+            const fs = require('fs');
+            const env = process.env.ENV_NAME;
+            const marker = `<!-- tf-plan:${env} -->`;
+            let body = fs.readFileSync(`${process.env.GITHUB_WORKSPACE}/plan-summaries/${env}.md`, 'utf8');
+            if (body.length > 60000) body = body.slice(0, 60000) + '\n\n_(truncated; see job summary)_';
+            body = `${marker}\n${body}\n\n<sub>commit ${context.sha.slice(0, 7)} · [run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})</sub>`;
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number, per_page: 100 });
+            const existing = comments.find(c => c.body && c.body.startsWith(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
+
+  claude-review:
+    name: claude review
+    needs: plan
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.CLAUDE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: plan-summary-*
+          path: plan-summaries
+          merge-multiple: true
+
+      - name: AWS credentials for Bedrock
+        if: vars.CLAUDE_USE_BEDROCK == 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.CLAUDE_BEDROCK_ROLE_ARN }}
+          role-session-name: gha-claude-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          use_bedrock: ${{ vars.CLAUDE_USE_BEDROCK == 'true' && 'true' || 'false' }}
+          claude_args: >-
+            --max-turns 25
+            ${{ vars.CLAUDE_MODEL && format('--model {0}', vars.CLAUDE_MODEL) || '' }}
+            --allowedTools "Read,Grep,Glob,Write,Bash(git diff *),Bash(git log *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh pr comment *),Bash(checkov *),mcp__github_inline_comment__create_inline_comment"
+          prompt: |
+            You are reviewing pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}
+            (base: ${{ github.event.pull_request.base.ref }}). You are a reviewer: do not commit or push.
+
+            Load the skills `terraform-plan-review`, `aws-security-baseline` and `tf-module-standards`.
+
+            Inputs:
+            - The diff: `git diff origin/${{ github.event.pull_request.base.ref }}...HEAD -- envs modules .github`
+            - Redacted plan summaries: ./plan-summaries/*.md  (never ask for raw plan JSON or state)
+
+            Do:
+            1. Check the plan summaries against the diff: unexpected resources, destroys/replacements,
+               drift, and every HIGH/MEDIUM finding. Decide if each is intended.
+            2. Review the changed Terraform/workflow code for security (IAM scope, network exposure,
+               encryption, logging, secrets), module standards and cost traps. Cite file:line.
+            3. Up to 8 inline comments for concrete, line-specific problems
+               (mcp__github_inline_comment__create_inline_comment). No nitpicks about formatting.
+            4. Write review.md and post it once with `gh pr comment ${{ github.event.pull_request.number }} --body-file review.md`:
+
+               ## Claude review — <SAFE TO APPLY | APPLY WITH CARE | DO NOT APPLY>
+               **Risk:** dev <L/M/H> · prod <L/M/H>
+               ### Blocking
+               ### Should fix
+               ### Notes
+               (Keep it under 40 lines. Empty sections: write "None".)
+
+  apply:
+    name: apply (${{ matrix.env }})
+    needs: plan
+    if: vars.AWS_PLAN_ROLE_ARN != '' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      max-parallel: 1 # dev first, then prod
+      fail-fast: true # a failed dev apply cancels the queued prod apply
+      matrix:
+        env: [dev, prod]
+    environment: ${{ matrix.env }} # prod: required reviewers gate this job
+    concurrency:
+      group: tf-apply-${{ matrix.env }}
+      cancel-in-progress: false # never cancel a running apply
+    defaults:
+      run:
+        working-directory: envs/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        id: dl
+        continue-on-error: true # no artifact = no changes for this env
+        with:
+          name: tfplan-${{ matrix.env }}
+          path: envs/${{ matrix.env }}
+
+      - name: No changes
+        if: steps.dl.outcome != 'success'
+        run: echo "No changes planned for ${{ matrix.env }}." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        if: steps.dl.outcome == 'success'
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: gha-apply-${{ matrix.env }}-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v4
+        if: steps.dl.outcome == 'success'
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform apply (exact reviewed plan)
+        if: steps.dl.outcome == 'success'
+        run: |
+          terraform init -lock-timeout=5m -no-color
+          # A stale plan (state changed since planning) fails here by design.
+          terraform apply -lock-timeout=5m -no-color -input=false tfplan
+          rm -f tfplan

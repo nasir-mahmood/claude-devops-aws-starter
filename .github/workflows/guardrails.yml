@@ -1,0 +1,36 @@
+# Regression-test the Claude Code guardrails (hooks + redacting summarizer) whenever they change.
+name: guardrails
+
+on:
+  pull_request:
+    paths:
+      - ".claude/**"
+      - "tests/**"
+      - ".github/workflows/guardrails.yml"
+  push:
+    branches: [main]
+    paths:
+      - ".claude/**"
+      - "tests/**"
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Settings and MCP config are valid JSON
+        run: |
+          python3 -m json.tool .claude/settings.json > /dev/null
+          python3 -m json.tool .mcp.json > /dev/null
+      - name: Hook + summarizer tests
+        run: ./tests/run_all.sh

@@ -1,0 +1,17 @@
+account_id        = "123456789012"
+region            = "us-east-1"
+owner             = "platform"
+github_org        = "your-org"
+github_repo       = "infra"
+state_bucket_name = "your-org-tfstate-123456789012"
+
+# Restrict who can assume the agent role (recommended): your Identity Center role ARNs
+# agent_trusted_principal_arns = ["arn:aws:iam::123456789012:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_PlatformEngineer_abc123"]
+
+# Optional: let the Claude GitHub Action use Bedrock via OIDC instead of an Anthropic API key
+enable_bedrock_role = false
+
+# environments = {
+#   dev  = {}
+#   prod = { permissions_boundary_arn = "arn:aws:iam::123456789012:policy/InfraPipelineBoundary" }
+# }

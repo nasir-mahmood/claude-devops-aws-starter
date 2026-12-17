@@ -1,0 +1,60 @@
+# Interactive Claude: mention @claude in an issue or PR comment.
+# Opt-in: set repo variable CLAUDE_ENABLED=true. Only members/collaborators can trigger it
+# (checked BEFORE any credentials are issued).
+name: claude
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  claude:
+    if: >-
+      vars.CLAUDE_ENABLED == 'true' && (
+      (
+        (github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') &&
+        contains(github.event.comment.body, '@claude') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+      ) || (
+        github.event_name == 'issues' &&
+        contains(github.event.issue.body, '@claude') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
+      ))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+    concurrency:
+      group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: AWS credentials for Bedrock
+        if: vars.CLAUDE_USE_BEDROCK == 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.CLAUDE_BEDROCK_ROLE_ARN }}
+          role-session-name: gha-claude-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          use_bedrock: ${{ vars.CLAUDE_USE_BEDROCK == 'true' && 'true' || 'false' }}
+          claude_args: >-
+            --max-turns 30
+            ${{ vars.CLAUDE_MODEL && format('--model {0}', vars.CLAUDE_MODEL) || '' }}
+            --allowedTools "Read,Grep,Glob,Edit,Write,Bash(./scripts/validate.sh *),Bash(terraform fmt *),Bash(terraform validate *),Bash(terraform init -backend=false *),Bash(git diff *),Bash(git log *),Bash(git status *)"

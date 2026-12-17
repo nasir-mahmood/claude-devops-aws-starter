@@ -1,0 +1,6 @@
+{
+  "env": {
+    "AWS_PROFILE": "claude-readonly",
+    "AWS_REGION": "us-east-1"
+  }
+}

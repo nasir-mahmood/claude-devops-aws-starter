@@ -1,0 +1,32 @@
+name: Bug report
+description: Something in the starter doesn't work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks! **Never paste secrets, account IDs you consider sensitive, state, or raw plan JSON.**
+        Security issues: please follow SECURITY.md instead of opening a public issue.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Hooks / guardrails, Plan summarizer, Subagents / skills, GitHub Actions, Bootstrap (IAM/OIDC/state), Setup scripts, Docs]
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: For hooks, include the exact command or file path that was wrongly allowed/blocked.
+    validations: { required: true }
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `./scripts/doctor.sh` (redact anything sensitive)
+      render: text

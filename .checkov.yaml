@@ -1,0 +1,11 @@
+# Repo-wide checkov config. Do NOT add global skips here; skip inline on the resource with a reason:
+#   #checkov:skip=CKV_AWS_XXX:<why this is acceptable here>
+framework:
+  - terraform
+  - github_actions
+compact: true
+quiet: true
+download-external-modules: false
+skip-download: true   # no calls to Prisma Cloud for guideline metadata (air-gap friendly)
+skip-path:
+  - .terraform

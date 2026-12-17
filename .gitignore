@@ -1,0 +1,36 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfplan
+tfplan*
+plan*.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+secrets*.tfvars
+*.auto.tfvars
+bootstrap/terraform.tfvars
+
+# Keep the lock files (they pin provider checksums)
+!.terraform.lock.hcl
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Claude Code: local overrides and audit logs stay local
+.claude/settings.local.json
+.claude/logs/
+CLAUDE.local.md
+
+# CI outputs
+plan-summaries/
+review.md

@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "terraform": {
+      "type": "stdio",
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "hashicorp/terraform-mcp-server:1.1.0"
+      ]
+    },
+    "aws-mcp": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-proxy-for-aws-cli@2.0.1",
+        "https://aws-mcp.us-east-1.api.aws/mcp",
+        "--profile", "claude-readonly",
+        "--region", "us-east-1",
+        "--metadata", "AWS_REGION=${AWS_REGION:-us-east-1}",
+        "--read-only"
+      ]
+    }
+  }
+}

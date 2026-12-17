@@ -1,0 +1,8 @@
+# Who must review what. `python3 scripts/setup.py init` swaps the handle below for your user or team.
+*                     @nasir-mahmood
+/.github/             @nasir-mahmood
+/.claude/             @nasir-mahmood
+/CLAUDE.md            @nasir-mahmood
+/tests/               @nasir-mahmood
+/bootstrap/           @nasir-mahmood
+/envs/prod/           @nasir-mahmood
